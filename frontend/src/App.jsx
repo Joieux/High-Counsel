@@ -1,199 +1,204 @@
-import { useState, useEffect } from 'react';
-import Sidebar from './components/Sidebar';
-import ChatInterface from './components/ChatInterface';
-import { api } from './api';
-import './App.css';
+import { useEffect, useState, useCallback } from "react";
+import Sidebar from "./components/Sidebar";
+import ChatInterface from "./components/ChatInterface";
+import "./App.css";
 
 function App() {
+  const [dark, setDark] = useState(false);
   const [conversations, setConversations] = useState([]);
   const [currentConversationId, setCurrentConversationId] = useState(null);
   const [currentConversation, setCurrentConversation] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
 
-  // Load conversations on mount
-  useEffect(() => {
-    loadConversations();
+  const initTheme = useCallback(() => {
+    const saved = localStorage.getItem("theme");
+    const isDark = saved === "dark";
+    document.documentElement.classList.toggle("dark", isDark);
+    setDark(isDark);
   }, []);
 
-  // Load conversation details when selected
   useEffect(() => {
-    if (currentConversationId) {
-      loadConversation(currentConversationId);
-    }
-  }, [currentConversationId]);
+    initTheme();
+  }, [initTheme]);
 
-  const loadConversations = async () => {
+  function toggleTheme() {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.classList.toggle("dark", next);
+    localStorage.setItem("theme", next ? "dark" : "light");
+  }
+
+  const loadConversations = useCallback(async () => {
     try {
-      const convs = await api.listConversations();
-      setConversations(convs);
-    } catch (error) {
-      console.error('Failed to load conversations:', error);
+      const res = await fetch("/api/conversations");
+      if (!res.ok) throw new Error(`Failed to load conversations: ${res.status}`);
+      const data = await res.json();
+      setConversations(Array.isArray(data) ? data : []);
+    } catch (err) {
+      console.error(err);
+      setConversations([]);
     }
-  };
+  }, []);
 
-  const loadConversation = async (id) => {
+  const loadConversationById = useCallback(async (id) => {
+    if (!id) return;
     try {
-      const conv = await api.getConversation(id);
-      setCurrentConversation(conv);
-    } catch (error) {
-      console.error('Failed to load conversation:', error);
+      const res = await fetch(`/api/conversations/${id}`);
+      if (!res.ok) throw new Error(`Failed to load conversation: ${res.status}`);
+      const data = await res.json();
+      setCurrentConversationId(id);
+      setCurrentConversation(data);
+    } catch (err) {
+      console.error(err);
+      setCurrentConversationId(null);
+      setCurrentConversation(null);
     }
-  };
+  }, []);
 
-  const handleNewConversation = async () => {
+  const createConversation = useCallback(async () => {
     try {
-      const newConv = await api.createConversation();
-      setConversations([
-        { id: newConv.id, created_at: newConv.created_at, message_count: 0 },
-        ...conversations,
-      ]);
-      setCurrentConversationId(newConv.id);
-    } catch (error) {
-      console.error('Failed to create conversation:', error);
+      const res = await fetch("/api/conversations", { method: "POST" });
+      if (!res.ok) throw new Error(`Failed to create conversation: ${res.status}`);
+      const convo = await res.json();
+      await loadConversations();
+      const newId = convo?.id || convo?.conversation_id;
+      if (newId) {
+        await loadConversationById(newId);
+      }
+    } catch (err) {
+      console.error(err);
     }
-  };
+  }, [loadConversations, loadConversationById]);
 
-  const handleSelectConversation = (id) => {
-    setCurrentConversationId(id);
-  };
-
-  const handleSendMessage = async (content) => {
-    if (!currentConversationId) return;
+  const sendMessage = useCallback(async (content) => {
+    if (!currentConversationId || isLoading) return;
 
     setIsLoading(true);
+
+    // Optimistically add the user message and a placeholder assistant message
+    setCurrentConversation((prev) => ({
+      ...prev,
+      messages: [
+        ...(prev?.messages || []),
+        { role: "user", content },
+        { role: "assistant", stage1: null, stage2: null, stage3: null, metadata: null, loading: { stage1: true } },
+      ],
+    }));
+
     try {
-      // Optimistically add user message to UI
-      const userMessage = { role: 'user', content };
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: [...prev.messages, userMessage],
-      }));
-
-      // Create a partial assistant message that will be updated progressively
-      const assistantMessage = {
-        role: 'assistant',
-        stage1: null,
-        stage2: null,
-        stage3: null,
-        metadata: null,
-        loading: {
-          stage1: false,
-          stage2: false,
-          stage3: false,
-        },
-      };
-
-      // Add the partial assistant message
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: [...prev.messages, assistantMessage],
-      }));
-
-      // Send message with streaming
-      await api.sendMessageStream(currentConversationId, content, (eventType, event) => {
-        switch (eventType) {
-          case 'stage1_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage1 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage1_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage1 = event.data;
-              lastMsg.loading.stage1 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage2_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage2 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage2_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage2 = event.data;
-              lastMsg.metadata = event.metadata;
-              lastMsg.loading.stage2 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage3_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage3 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage3_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage3 = event.data;
-              lastMsg.loading.stage3 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'title_complete':
-            // Reload conversations to get updated title
-            loadConversations();
-            break;
-
-          case 'complete':
-            // Stream complete, reload conversations list
-            loadConversations();
-            setIsLoading(false);
-            break;
-
-          case 'error':
-            console.error('Stream error:', event.message);
-            setIsLoading(false);
-            break;
-
-          default:
-            console.log('Unknown event type:', eventType);
-        }
+      const res = await fetch(`/api/conversations/${currentConversationId}/message/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content }),
       });
-    } catch (error) {
-      console.error('Failed to send message:', error);
-      // Remove optimistic messages on error
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: prev.messages.slice(0, -2),
-      }));
+
+      if (!res.ok) throw new Error(`Failed to send message: ${res.status}`);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        const chunk = decoder.decode(value);
+        const lines = chunk.split("\n");
+
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          let event;
+          try {
+            event = JSON.parse(line.slice(6));
+          } catch {
+            continue;
+          }
+
+          setCurrentConversation((prev) => {
+            const msgs = [...(prev?.messages || [])];
+            const last = { ...msgs[msgs.length - 1] };
+
+            if (event.type === "stage1_complete") {
+              last.stage1 = event.stage1;
+              last.loading = { stage2: true };
+            } else if (event.type === "stage2_complete") {
+              last.stage2 = event.stage2;
+              last.metadata = {
+                label_to_model: event.label_to_model,
+                aggregate_rankings: event.aggregate_rankings,
+              };
+              last.loading = { stage3: true };
+            } else if (event.type === "stage3_complete") {
+              last.stage3 = event.stage3;
+              last.loading = null;
+            } else if (event.type === "title_complete") {
+              // Title generated — update sidebar
+              loadConversations();
+            } else if (event.type === "error") {
+              last.loading = null;
+              last.error = event.message || "An error occurred";
+            }
+
+            msgs[msgs.length - 1] = last;
+            return { ...prev, messages: msgs };
+          });
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      setCurrentConversation((prev) => {
+        const msgs = [...(prev?.messages || [])];
+        const last = { ...msgs[msgs.length - 1] };
+        last.loading = null;
+        last.error = err.message;
+        msgs[msgs.length - 1] = last;
+        return { ...prev, messages: msgs };
+      });
+    } finally {
       setIsLoading(false);
+      loadConversations();
     }
-  };
+  }, [currentConversationId, isLoading, loadConversations]);
+
+  useEffect(() => {
+    loadConversations();
+  }, [loadConversations]);
+
+  useEffect(() => {
+    if (currentConversationId) return;
+    if (!conversations || conversations.length === 0) return;
+    const first = conversations[0];
+    const firstId = first?.id || first?.conversation_id;
+    if (firstId) loadConversationById(firstId);
+  }, [conversations, currentConversationId, loadConversationById]);
 
   return (
     <div className="app">
-      <Sidebar
-        conversations={conversations}
-        currentConversationId={currentConversationId}
-        onSelectConversation={handleSelectConversation}
-        onNewConversation={handleNewConversation}
-      />
-      <ChatInterface
-        conversation={currentConversation}
-        onSendMessage={handleSendMessage}
-        isLoading={isLoading}
-      />
+      <header className="app-header">
+        <div className="app-header-left">
+          <h1 className="app-title">High Counsel</h1>
+        </div>
+        <div className="app-header-right">
+          <button type="button" className="theme-toggle" onClick={toggleTheme}>
+            {dark ? "Light mode" : "Dark mode"}
+          </button>
+        </div>
+      </header>
+
+      <div className="app-body">
+        <Sidebar
+          conversations={conversations}
+          currentConversationId={currentConversationId}
+          onSelectConversation={loadConversationById}
+          onNewConversation={createConversation}
+        />
+
+        <ChatInterface
+          conversation={currentConversation}
+          onSendMessage={sendMessage}
+          isLoading={isLoading}
+          onNewConversation={createConversation}
+        />
+      </div>
     </div>
   );
 }
